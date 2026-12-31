@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,31 +34,9 @@ export async function runFirestoreRecovery(
   let child: ChildProcess | undefined;
 
   try {
-    const [firestorePort, websocketPort, hubPort, loggingPort] =
-      await findAvailablePorts(4);
-    const configPath = join(temporaryDirectory, "firebase.json");
+    const ports = await findAvailablePorts(12);
     const credentialPath = join(temporaryDirectory, "local-credential.json");
     await writeLocalCredential(credentialPath, projectId);
-    await writeFile(
-      configPath,
-      JSON.stringify({
-        firestore: {
-          rules: join(repositoryRoot, "firestore.rules"),
-          indexes: join(repositoryRoot, "firestore.indexes.json"),
-        },
-        emulators: {
-          firestore: {
-            host: "127.0.0.1",
-            port: firestorePort,
-            websocketPort,
-          },
-          hub: { host: "127.0.0.1", port: hubPort },
-          logging: { host: "127.0.0.1", port: loggingPort },
-          ui: { enabled: false },
-          singleProjectMode: true,
-        },
-      }),
-    );
 
     const environment = buildSanitizedEnvironment(source, {
       FIREBASE_PROJECT_ID: projectId,
@@ -73,40 +51,52 @@ export async function runFirestoreRecovery(
     const scenario = join(repositoryRoot, "tests/recovery/scenario.ts");
     const tsx = join(repositoryRoot, "node_modules/.bin/tsx");
 
-    child = startPhase({
-      firebase,
-      configPath,
-      projectId,
-      temporaryDirectory,
-      environment,
-      command: `${shellQuote(tsx)} ${shellQuote(scenario)} seed`,
-      exportDirectory,
-    });
-    await waitForSuccess(child, "Firestore recovery seed and export");
-    child = undefined;
-
-    child = startPhase({
-      firebase,
-      configPath,
-      projectId,
-      temporaryDirectory,
-      environment,
-      command: `${shellQuote(tsx)} ${shellQuote(scenario)} empty`,
-    });
-    await waitForSuccess(child, "Firestore recovery reset verification");
-    child = undefined;
-
-    child = startPhase({
-      firebase,
-      configPath,
-      projectId,
-      temporaryDirectory,
-      environment,
-      command: `${shellQuote(tsx)} ${shellQuote(scenario)} recovered`,
-      importDirectory: exportDirectory,
-    });
-    await waitForSuccess(child, "Firestore recovery import verification");
-    child = undefined;
+    const phases = ["seed", "empty", "recovered"] as const;
+    for (const [index, phase] of phases.entries()) {
+      const phaseDirectory = join(temporaryDirectory, phase);
+      await mkdir(phaseDirectory);
+      const [firestorePort, websocketPort, hubPort, loggingPort] = ports.slice(
+        index * 4,
+        index * 4 + 4,
+      );
+      const configPath = join(phaseDirectory, "firebase.json");
+      await writeFile(
+        configPath,
+        JSON.stringify({
+          firestore: {
+            rules: join(repositoryRoot, "firestore.rules"),
+            indexes: join(repositoryRoot, "firestore.indexes.json"),
+          },
+          emulators: {
+            firestore: {
+              host: "127.0.0.1",
+              port: firestorePort,
+              websocketPort,
+            },
+            hub: { host: "127.0.0.1", port: hubPort },
+            logging: { host: "127.0.0.1", port: loggingPort },
+            ui: { enabled: false },
+            singleProjectMode: true,
+          },
+        }),
+      );
+      child = startPhase({
+        firebase,
+        configPath,
+        projectId,
+        temporaryDirectory: phaseDirectory,
+        environment,
+        command: `${shellQuote(tsx)} ${shellQuote(scenario)} ${phase}`,
+        ...(phase === "seed" ? { exportDirectory } : {}),
+        ...(phase === "recovered" ? { importDirectory: exportDirectory } : {}),
+      });
+      await waitForSuccess(
+        child,
+        `Firestore recovery ${phase}`,
+        phaseDirectory,
+      );
+      child = undefined;
+    }
   } finally {
     if (child) await stopChild(child);
     await rm(temporaryDirectory, { force: true, recursive: true });
@@ -166,14 +156,47 @@ async function writeLocalCredential(path: string, projectId: string) {
   );
 }
 
-async function waitForSuccess(child: ChildProcess, label: string) {
+async function waitForSuccess(
+  child: ChildProcess,
+  label: string,
+  directory: string,
+) {
   const code = await new Promise<number | null>((resolveExit, reject) => {
     child.once("error", reject);
-    child.once("exit", resolveExit);
+    child.once("close", resolveExit);
   });
   if (code !== 0) {
-    throw new Error(`${label} exited with code ${code ?? "unknown"}.`);
+    let diagnostic = "";
+    try {
+      const log = await readFile(join(directory, "firebase-debug.log"), "utf8");
+      diagnostic = recoveryFailureDiagnostic(log);
+    } catch {
+      // The CLI can fail before it creates its log.
+    }
+    throw new Error(
+      `${label} exited with code ${code ?? "unknown"}.${diagnostic ? ` ${diagnostic}` : ""}`,
+    );
   }
+}
+
+export function recoveryFailureDiagnostic(log: string): string {
+  // Emit only system codes and function names, never environment or log bodies.
+  const codes = [
+    ...new Set(
+      log.match(
+        /\bE(?:ADDRINUSE|ACCES|PERM|NOENT|CONNRESET|CONNREFUSED|PIPE|BADF|MFILE|NFILE)\b/g,
+      ) ?? [],
+    ),
+  ];
+  const frames = [...log.matchAll(/^\s+at ([\w.$<>]+)\s*\(/gm)]
+    .slice(-6)
+    .map((match) => match[1]);
+  return [
+    codes.length ? `System codes: ${codes.join(", ")}.` : "",
+    frames.length ? `Stack functions: ${frames.join(", ")}.` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
